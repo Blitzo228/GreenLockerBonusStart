@@ -1,19 +1,157 @@
-﻿using System.Linq;
+﻿using System.Collections.Generic;
+using System.Linq;
 using HarmonyLib;
 using MTM101BaldAPI.Registers;
 using UnityEngine;
 
 namespace GreenLockerBonusStart
 {
-    public class LockerID : MonoBehaviour
-    {
-        public int ID;
-    }
-
     public static class LockerHelper
     {
+        public static bool SkipGeneration;
+        private static CoreGameManager _lastManager = null!;
+        private static EnvironmentController? _currentEc;
+        private static bool _generated;
+        private static readonly HashSet<EnvironmentController> _carryOverUsed = new HashSet<EnvironmentController>();
+        private static readonly Dictionary<int, ItemObject[]> _customLockerItems = new Dictionary<int, ItemObject[]>();
+
+        public static void EnsureRun(CoreGameManager manager)
+        {
+            if (_lastManager != manager)
+            {
+                _lastManager = manager;
+                _generated = false;
+                SkipGeneration = false;
+                _currentEc = null;
+                _carryOverUsed.Clear();
+                _customLockerItems.Clear();
+            }
+        }
+
+        public static void FillCurrent()
+        {
+            CoreGameManager cm = Singleton<CoreGameManager>.Instance;
+            if (cm == null) return;
+            EnsureRun(cm);
+            if (_generated || SkipGeneration) return;
+
+            ItemObject[] current = cm.currentLockerItems;
+            if (current == null || current.Length < 3) return;
+
+            ItemObject[] generated = GenerateItems();
+            for (int i = 0; i < current.Length && i < generated.Length; i++)
+            {
+                current[i] = generated[i];
+            }
+            _generated = true;
+        }
+
+        public static void RespawnAll()
+        {
+            CoreGameManager cm = Singleton<CoreGameManager>.Instance;
+            if (cm == null) return;
+            EnsureRun(cm);
+            SkipGeneration = false;
+            _generated = false;
+            FillCurrent();
+            _customLockerItems.Clear();
+
+            var lockers = Object.FindObjectsOfType<StorageLocker>();
+            foreach (var locker in lockers)
+            {
+                LockerHelper.AssignToLocker(locker);
+            }
+        }
+
+        public static ItemObject[]? GetItemsForLocker(StorageLocker locker)
+        {
+            CoreGameManager cm = Singleton<CoreGameManager>.Instance;
+            if (cm == null) return null;
+            EnvironmentController ec = locker.Ec;
+            if (ec == null) return null;
+            EnsureRun(cm);
+
+            if (ec != _currentEc)
+            {
+                _currentEc = ec;
+                _carryOverUsed.Clear();
+                _customLockerItems.Clear();
+            }
+
+            int id = locker.GetInstanceID();
+            if (_customLockerItems.TryGetValue(id, out ItemObject[]? set))
+            {
+                return set;
+            }
+
+            if (!_carryOverUsed.Contains(ec))
+            {
+                FillCurrent();
+                _carryOverUsed.Add(ec);
+                return cm.currentLockerItems;
+            }
+
+            set = GenerateItems();
+            _customLockerItems[id] = set;
+            return set;
+        }
+
+        public static void AssignToLocker(StorageLocker locker)
+        {
+            ItemObject[]? set = GetItemsForLocker(locker);
+            if (set == null) return;
+
+            var pickups = (Pickup[])AccessTools.Field(typeof(StorageLocker), "pickup").GetValue(locker);
+            if (pickups == null) return;
+
+            for (int i = 0; i < pickups.Length && i < set.Length; i++)
+            {
+                if (pickups[i] != null)
+                {
+                    pickups[i].AssignItem(set[i]);
+                }
+            }
+        }
+
+        public static void SyncFromLocker(StorageLocker locker)
+        {
+            CoreGameManager cm = Singleton<CoreGameManager>.Instance;
+            if (cm == null || locker.Ec == null) return;
+
+            var pickups = (Pickup[])AccessTools.Field(typeof(StorageLocker), "pickup").GetValue(locker);
+            if (pickups == null) return;
+
+            int id = locker.GetInstanceID();
+            if (_customLockerItems.TryGetValue(id, out ItemObject[]? set))
+            {
+                for (int i = 0; i < pickups.Length && i < set.Length; i++)
+                {
+                    if (pickups[i] != null && pickups[i].item != null)
+                    {
+                        set[i] = pickups[i].item;
+                    }
+                }
+                return;
+            }
+
+            if (!_carryOverUsed.Contains(locker.Ec)) return;
+            ItemObject[] current = cm.currentLockerItems;
+            if (current == null) return;
+
+            for (int i = 0; i < pickups.Length && i < current.Length; i++)
+            {
+                if (pickups[i] != null && pickups[i].item != null)
+                {
+                    current[i] = pickups[i].item;
+                }
+            }
+        }
+
         public static ItemObject[] GenerateItems()
         {
+            var result = new ItemObject[3];
+            if (ItemMetaStorage.Instance == null) return result;
+
             var pool = ItemMetaStorage.Instance.GetAllWithoutFlags(ItemFlags.Unobtainable)
                 .Where(x => x.id != Items.None && x.id != Items.Map && x.id != Items.BusPass)
                 .Where(x => x.tags == null || (!x.tags.Contains("lost_item") && !x.tags.Contains("shape_key") && !x.tags.Contains("GL_NotAllowed")))
@@ -21,7 +159,6 @@ namespace GreenLockerBonusStart
                 .Where(x => x != null)
                 .ToList();
 
-            var result = new ItemObject[3];
             if (pool.Count > 0)
             {
                 for (int i = 0; i < result.Length; i++)
@@ -36,57 +173,45 @@ namespace GreenLockerBonusStart
     [HarmonyPatch(typeof(CoreGameManager), "Start")]
     public static class CoreGameManagerPatch
     {
-        [HarmonyPrefix]
-        public static void Prefix()
+        [HarmonyPostfix]
+        public static void Postfix()
         {
-            BasePlugin.LockerLoot.Clear();
+            try
+            {
+                LockerHelper.FillCurrent();
+                var lockers = Object.FindObjectsOfType<StorageLocker>();
+                foreach (var locker in lockers)
+                {
+                    LockerHelper.AssignToLocker(locker);
+                }
+            }
+            catch { }
         }
     }
 
-    [HarmonyPatch(typeof(BaseGameManager), "Initialize")]
-    public static class BaseGameManagerPatch
+    [HarmonyPatch(typeof(CoreGameManager), "RestoreSavedLockerItems")]
+    public static class RestoreLockerPatch
     {
-        [HarmonyPrefix]
-        public static void Prefix()
+        static void Postfix()
         {
-            BasePlugin.LockerIndex = 0;
+            try
+            {
+                LockerHelper.SkipGeneration = true;
+            }
+            catch { }
         }
     }
 
     [HarmonyPatch(typeof(StorageLocker), "Start")]
     public static class StorageLockerStartPatch
     {
-        static void Prefix(StorageLocker __instance)
-        {
-            var comp = __instance.GetComponent<LockerID>();
-            if (comp == null)
-            {
-                comp = __instance.gameObject.AddComponent<LockerID>();
-                comp.ID = BasePlugin.LockerIndex++;
-            }
-
-            if (!BasePlugin.LockerLoot.ContainsKey(comp.ID))
-            {
-                BasePlugin.LockerLoot[comp.ID] = LockerHelper.GenerateItems();
-            }
-        }
-
         static void Postfix(StorageLocker __instance)
         {
-            var comp = __instance.GetComponent<LockerID>();
-            if (comp == null) return;
-
-            var pickups = (Pickup[])AccessTools.Field(typeof(StorageLocker), "pickup").GetValue(__instance);
-            if (pickups != null && BasePlugin.LockerLoot.TryGetValue(comp.ID, out ItemObject[] items))
+            try
             {
-                for (int i = 0; i < pickups.Length; i++)
-                {
-                    if (pickups[i] != null && i < items.Length)
-                    {
-                        pickups[i].AssignItem(items[i]);
-                    }
-                }
+                LockerHelper.AssignToLocker(__instance);
             }
+            catch { }
         }
     }
 
@@ -95,20 +220,11 @@ namespace GreenLockerBonusStart
     {
         static void Postfix(StorageLocker __instance)
         {
-            var comp = __instance.GetComponent<LockerID>();
-            if (comp == null) return;
-
-            var pickups = (Pickup[])AccessTools.Field(typeof(StorageLocker), "pickup").GetValue(__instance);
-            if (pickups != null && BasePlugin.LockerLoot.TryGetValue(comp.ID, out ItemObject[] items))
+            try
             {
-                for (int i = 0; i < pickups.Length; i++)
-                {
-                    if (i < items.Length)
-                    {
-                        items[i] = pickups[i].item;
-                    }
-                }
+                LockerHelper.SyncFromLocker(__instance);
             }
+            catch { }
         }
     }
 
@@ -127,33 +243,14 @@ namespace GreenLockerBonusStart
         static void Postfix()
         {
             _timer -= Time.deltaTime;
-            if (_timer <= 0f)
+            if (_timer > 0f) return;
+            _timer = 120f;
+
+            try
             {
-                _timer = 120f;
+                LockerHelper.RespawnAll();
 
-                BasePlugin.LockerLoot.Clear();
                 var lockers = Object.FindObjectsOfType<StorageLocker>();
-
-                foreach (var locker in lockers)
-                {
-                    var comp = locker.GetComponent<LockerID>();
-                    if (comp == null) continue;
-
-                    BasePlugin.LockerLoot[comp.ID] = LockerHelper.GenerateItems();
-
-                    var pickups = (Pickup[])AccessTools.Field(typeof(StorageLocker), "pickup").GetValue(locker);
-                    if (pickups != null)
-                    {
-                        for (int i = 0; i < pickups.Length; i++)
-                        {
-                            if (pickups[i] != null && i < BasePlugin.LockerLoot[comp.ID].Length)
-                            {
-                                pickups[i].AssignItem(BasePlugin.LockerLoot[comp.ID][i]);
-                            }
-                        }
-                    }
-                }
-
                 var player = Singleton<CoreGameManager>.Instance != null ? Singleton<CoreGameManager>.Instance.GetPlayer(0) : null;
                 StorageLocker? closestLocker = null;
                 float minDist = float.MaxValue;
@@ -198,6 +295,7 @@ namespace GreenLockerBonusStart
                     }
                 }
             }
+            catch { }
         }
     }
 }
